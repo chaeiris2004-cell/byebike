@@ -14,6 +14,7 @@ const horizons = [
 const state = {
   allStations: [],
   baseTime: null,
+  historyHour: null,
   fetchedAt: null,
   nextFetchAt: null,
   stale: false,
@@ -180,7 +181,10 @@ function toDashboardData(payload) {
       }
     }
 
-    const stock = { now: stockNow };
+    const stock = {
+      now: stockNow,
+      delta1h: Number.isInteger(rawStock.delta1h) ? rawStock.delta1h : null
+    };
     let previousStock = stockNow;
     for (const key of ['h1', 'h2', 'h3']) {
       const suppliedStock = stockValue(rawStock[key]);
@@ -209,6 +213,7 @@ function toDashboardData(payload) {
 
   return {
     baseTime: payload.baseTime || (payload.fetchedAt ? new Date(payload.fetchedAt * 1000).toISOString() : new Date().toISOString()),
+    historyHour: typeof payload.history_hour === 'string' ? payload.history_hour : null,
     fetchedAt: Number.isFinite(payload.fetchedAt) ? payload.fetchedAt : Date.now() / 1000,
     nextFetchAt: Number.isFinite(payload.nextFetchAt)
       ? payload.nextFetchAt
@@ -629,22 +634,18 @@ function renderSelectedStation(station) {
   current.className = 'map-info-current';
   content.append(current);
 
-  for (const { key } of horizons.filter(({ key }) => key !== 'now')) {
-    const period = document.createElement('div');
-    period.className = 'map-info-period';
-    const heading = textNode('span', `+${key.slice(1)}h`);
-    heading.className = 'map-info-period-label';
-    const flow = station.flow[key];
-    const flowText = Number.isFinite(flow) ? `${flow > 0 ? '+' : flow < 0 ? '−' : ''}${formatStock(Math.abs(flow))} (대)` : '-';
-    const flowRow = textNode('span', `순증감 ${flowText}`);
-    flowRow.className = `map-info-flow${flow < 0 ? ' shortage' : flow > 0 ? ' surplus' : ''}`;
-    const volumeRow = textNode('span', `이용량 ${formatStock(station.volume[key])} (대)`);
-    volumeRow.className = 'map-info-volume';
-    const stockRow = textNode('span', `예상 재고 ${formatStock(station.stock[key])} / 거치대 ${formatStock(station.rackTotCnt)} (대)`);
-    stockRow.className = 'map-info-stock';
-    period.append(heading, flowRow, volumeRow, stockRow);
-    content.append(period);
+  const delta = station.stock.delta1h;
+  const historyHour = state.historyHour;
+  const hasHistoryHour = typeof historyHour === 'string' && /^\d{10}$/.test(historyHour);
+  const deltaText = Number.isInteger(delta) && hasHistoryHour
+    ? `${(Number(historyHour.slice(8, 10)) + 23) % 24}→${Number(historyHour.slice(8, 10))}시 순증감 ${delta > 0 ? '+' : ''}${delta}대 (근사)`
+    : '직전 1시간 순증감 —';
+  const deltaLine = textNode('span', deltaText);
+  deltaLine.className = 'map-info-delta';
+  if (Number.isInteger(delta)) {
+    deltaLine.classList.add(delta > 0 ? 'increase' : delta < 0 ? 'decrease' : 'neutral');
   }
+  content.append(deltaLine);
   return content;
 }
 
@@ -1280,6 +1281,7 @@ async function loadData({ force = false } = {}) {
     const dashboardData = toDashboardData(payload);
     state.allStations = dashboardData.stations;
     state.baseTime = dashboardData.baseTime;
+    state.historyHour = dashboardData.historyHour;
     state.fetchedAt = dashboardData.fetchedAt;
     state.nextFetchAt = dashboardData.stale
       ? Date.now() / 1000 + config.refreshIntervalMs / 1000

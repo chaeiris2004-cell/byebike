@@ -1,5 +1,6 @@
 import json
 import math
+import logging
 import os
 import threading
 import time
@@ -17,12 +18,14 @@ API_BASE = "http://openapi.seoul.go.kr:8088"
 CACHE_SECONDS = 300
 DAILY_CALL_LIMIT = 800
 DIRECTORY_CACHE_SECONDS = 21600
+logger = logging.getLogger(__name__)
 PAGE_SIZE = 1000
 SAMPLE_PAGE_SIZE = 5
 SEOUL_DISTRICTS = (
     "종로구", "중구", "용산구", "성동구", "광진구", "동대문구", "중랑구", "성북구",
     "강북구", "도봉구", "노원구", "은평구", "서대문구", "마포구", "양천구", "강서구",
     "구로구", "금천구", "영등포구", "동작구", "관악구", "서초구", "강남구", "송파구",
+HIST_RETRY_TTL_SECONDS = 120
     "강동구",
 )
 QUOTA_FILE = BASE_DIR / ".quota.json"
@@ -35,6 +38,7 @@ cache_expires_at = 0.0
 cached_stale_reason = None
 cached_directory = None
 directory_cache_expires_at = 0.0
+hist_cache_lock = threading.Lock()
 
 
 def load_env_file():
@@ -42,6 +46,8 @@ def load_env_file():
     if not env_path.is_file():
         return
 
+hist_cache = {}
+hist_retry_after = {}
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -188,6 +194,160 @@ def normalize_station(row):
         "shared": parse_float(row.get("shared")),
         "extra": {key: value for key, value in row.items() if key not in known_fields},
     }
+
+def fetch_hist_snapshot(api_key, hour):
+    stocks = {}
+    start = 1
+
+    while True:
+        end = start + PAGE_SIZE - 1
+        reserve_api_call()
+        encoded_key = quote(api_key, safe="")
+        url = f"{API_BASE}/{encoded_key}/json/bikeListHist/{start}/{end}/{hour}"
+        request = Request(url, headers={"User-Agent": "TtareungyiMap/1.0"})
+        with urlopen(request, timeout=15) as response:
+            body = response.read()
+
+        try:
+            payload = json.loads(body.decode("utf-8-sig"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            try:
+                root = ET.fromstring(body)
+            except ET.ParseError:
+                raise ApiError("서울 API가 JSON 또는 XML 응답을 반환하지 않았습니다.") from None
+            values = {
+                node.tag.split("}")[-1]: (node.text or "").strip()
+                for node in root.iter()
+                if len(node) == 0
+            }
+            code = values.get("CODE", "API-ERROR")
+            message = values.get("MESSAGE", "서울 API에서 오류 응답을 반환했습니다.")
+            if code == "INFO-200":
+                return {}
+            raise ApiError(f"{code}: {message}")
+
+        if not isinstance(payload, dict):
+            raise ApiError("서울 API 응답 형식이 올바르지 않습니다.")
+        data = payload.get("getStationListHist")
+        if not isinstance(data, dict):
+            result = payload.get("RESULT", {})
+            if isinstance(result, dict) and result.get("CODE") == "INFO-200":
+                return {}
+            if not isinstance(result, dict):
+                result = {}
+            raise ApiError(result.get("MESSAGE", "서울 API 응답 형식이 올바르지 않습니다."))
+
+        result = data.get("RESULT", {})
+        if not isinstance(result, dict):
+            raise ApiError("서울 API 이력 응답 형식이 올바르지 않습니다.")
+        code = result.get("CODE")
+        if code == "INFO-200":
+            return {}
+        if code not in (None, "INFO-000"):
+            raise ApiError(result.get("MESSAGE", "서울 API 요청에 실패했습니다."))
+
+        rows = data.get("row", [])
+        if not isinstance(rows, list):
+            raise ApiError("서울 API 이력 응답 형식이 올바르지 않습니다.")
+        if not rows:
+            return stocks
+
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ApiError("서울 API 이력 응답 형식이 올바르지 않습니다.")
+            station_id = str(row.get("stationId", ""))
+            stock = parse_int(row.get("parkingBikeTotCnt"))
+            if station_id and stock is not None:
+                stocks[station_id] = stock
+
+        if len(rows) < PAGE_SIZE:
+            return stocks
+        start += PAGE_SIZE
+
+
+def get_cached_hist_snapshot(api_key, hour):
+    with hist_cache_lock:
+        if hour in hist_cache:
+            return hist_cache[hour]
+
+        retry_after = hist_retry_after.get(hour)
+        if retry_after is not None:
+            if time.monotonic() < retry_after:
+                return {}
+            del hist_retry_after[hour]
+
+        try:
+            snapshot = fetch_hist_snapshot(api_key, hour)
+        except (ApiError, URLError, TimeoutError, ValueError, OSError) as error:
+            hist_retry_after[hour] = time.monotonic() + HIST_RETRY_TTL_SECONDS
+            _prune_hist_cache()
+            logger.warning(
+                "Bike history lookup failed (%s); retrying after the history retry TTL.",
+                type(error).__name__,
+            )
+            return {}
+
+        if snapshot:
+            hist_cache[hour] = snapshot
+            hist_retry_after.pop(hour, None)
+        else:
+            hist_retry_after[hour] = time.monotonic() + HIST_RETRY_TTL_SECONDS
+        _prune_hist_cache()
+        return snapshot
+
+
+def _prune_hist_cache():
+    retained_hours = set(sorted(set(hist_cache) | set(hist_retry_after))[-4:])
+    for cached_hour in tuple(hist_cache):
+        if cached_hour not in retained_hours:
+            del hist_cache[cached_hour]
+    for cached_hour in tuple(hist_retry_after):
+        if cached_hour not in retained_hours:
+            del hist_retry_after[cached_hour]
+
+
+def history_target_hour(now=None):
+    delay_minutes = int(os.environ.get("HIST_PUBLISH_DELAY_MIN", "3"))
+    if delay_minutes < 0:
+        raise ValueError("HIST_PUBLISH_DELAY_MIN은 0 이상이어야 합니다.")
+
+    current_time = now or datetime.now(KOREA_TIMEZONE)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=KOREA_TIMEZONE)
+    target_time = current_time - timedelta(minutes=delay_minutes)
+    return target_time.replace(minute=0, second=0, microsecond=0).strftime("%Y%m%d%H")
+
+
+def find_hist_snapshot(api_key, target_hour):
+    target_time = datetime.strptime(target_hour, "%Y%m%d%H").replace(tzinfo=KOREA_TIMEZONE)
+    for hours_back in range(3):
+        hour = (target_time - timedelta(hours=hours_back)).strftime("%Y%m%d%H")
+        snapshot = get_cached_hist_snapshot(api_key, hour)
+        if snapshot:
+            return hour, snapshot
+    return None, {}
+
+
+def load_history_deltas(api_key):
+    requested_hour = history_target_hour()
+    current_hour, current_snapshot = find_hist_snapshot(api_key, requested_hour)
+    if current_hour is None:
+        return requested_hour, {}
+
+    previous_target = (
+        datetime.strptime(current_hour, "%Y%m%d%H")
+        .replace(tzinfo=KOREA_TIMEZONE) - timedelta(hours=1)
+    ).strftime("%Y%m%d%H")
+    previous_snapshot = get_cached_hist_snapshot(api_key, previous_target)
+    if not previous_snapshot:
+        return current_hour, {}
+    deltas = {
+        station_id: current_stock - previous_snapshot[station_id]
+        for station_id, current_stock in current_snapshot.items()
+        if station_id in previous_snapshot
+    }
+    return current_hour, deltas
+
 
 
 def haversine_distance(latitude, longitude, other_latitude, other_longitude):
@@ -369,6 +529,17 @@ def get_stations():
             result["fetchedAt"] + CACHE_SECONDS - time.time(),
         )
         return station_response()
+    history_hour = None
+    deltas = {}
+    if not is_sample:
+        try:
+            history_hour, deltas = load_history_deltas(api_key)
+        except (ApiError, URLError, TimeoutError, ValueError, OSError) as error:
+            logger.warning(
+                "Bike history lookup failed (%s); hourly deltas are unavailable.",
+                type(error).__name__,
+            )
+            history_hour = None
 
 
 def station_response():
@@ -380,12 +551,17 @@ def station_response():
     else:
         response.pop("stale", None)
         response.pop("staleReason", None)
+        station["stock"] = {
+            "now": station["bikeCount"],
+            "delta1h": deltas.get(station["id"]),
+        }
     return response
 
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        "history_hour": history_hour,
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
