@@ -1,7 +1,11 @@
+import gzip
 import json
-import math
 import logging
+import math
 import os
+import shutil
+import subprocess
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -14,18 +18,19 @@ from urllib.request import Request, urlopen
 
 
 BASE_DIR = Path(__file__).resolve().parent
+logger = logging.getLogger(__name__)
 API_BASE = "http://openapi.seoul.go.kr:8088"
 CACHE_SECONDS = 300
 DAILY_CALL_LIMIT = 800
 DIRECTORY_CACHE_SECONDS = 21600
-logger = logging.getLogger(__name__)
 PAGE_SIZE = 1000
 SAMPLE_PAGE_SIZE = 5
+HIST_RETRY_TTL_SECONDS = 120
+NGROK_DOMAIN = "unmurmurously-nontrading-sherice.ngrok-free.dev"
 SEOUL_DISTRICTS = (
     "종로구", "중구", "용산구", "성동구", "광진구", "동대문구", "중랑구", "성북구",
     "강북구", "도봉구", "노원구", "은평구", "서대문구", "마포구", "양천구", "강서구",
     "구로구", "금천구", "영등포구", "동작구", "관악구", "서초구", "강남구", "송파구",
-HIST_RETRY_TTL_SECONDS = 120
     "강동구",
 )
 QUOTA_FILE = BASE_DIR / ".quota.json"
@@ -33,12 +38,16 @@ KOREA_TIMEZONE = timezone(timedelta(hours=9))
 cache_lock = threading.Lock()
 quota_lock = threading.Lock()
 directory_cache_lock = threading.Lock()
+hist_cache_lock = threading.Lock()
 cached_result = None
+cached_station_body = None
+cached_gzip_station_body = None
 cache_expires_at = 0.0
 cached_stale_reason = None
 cached_directory = None
 directory_cache_expires_at = 0.0
-hist_cache_lock = threading.Lock()
+hist_cache = {}
+hist_retry_after = {}
 
 
 def load_env_file():
@@ -46,8 +55,6 @@ def load_env_file():
     if not env_path.is_file():
         return
 
-hist_cache = {}
-hist_retry_after = {}
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -65,6 +72,52 @@ hist_retry_after = {}
 
 
 load_env_file()
+
+
+def start_ngrok(port):
+    ngrok_key = os.environ.get("ngrok_key", "").strip()
+    if not ngrok_key:
+        raise RuntimeError(".env 또는 환경 변수에 ngrok_key를 설정해야 합니다.")
+
+    ngrok_executable = shutil.which("ngrok")
+    if not ngrok_executable:
+        raise RuntimeError("ngrok CLI를 찾을 수 없습니다. ngrok을 설치한 뒤 다시 실행해 주세요.")
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        suffix=".yml",
+        delete=False,
+    ) as config_file:
+        config_path = Path(config_file.name)
+        config_file.write(f"version: '2'\nauthtoken: {json.dumps(ngrok_key)}\n")
+
+    process = None
+    try:
+        process = subprocess.Popen(
+            [
+                ngrok_executable,
+                "http",
+                f"--config={config_path}",
+                f"--domain={NGROK_DOMAIN}",
+                str(port),
+            ]
+        )
+        for _ in range(20):
+            if process.poll() is not None:
+                raise RuntimeError("ngrok이 시작되지 않았습니다. 인증키와 예약 도메인을 확인해 주세요.")
+            time.sleep(0.1)
+        return process, config_path
+    except (OSError, RuntimeError, KeyboardInterrupt):
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        config_path.unlink(missing_ok=True)
+        raise
 
 
 class ApiError(Exception):
@@ -141,59 +194,6 @@ def fetch_page(api_key, start, end, service="bikeList", response_key="rentBikeSt
         raise ApiError(result.get("MESSAGE", "서울 API 요청에 실패했습니다."))
     return data
 
-
-def read_api_key():
-    configured = os.environ.get("bike_api", "").strip() or os.environ.get("SEOUL_API_KEY", "").strip()
-    if not configured:
-        return ""
-
-    parsed = urlsplit(configured)
-    if not parsed.scheme and not parsed.netloc:
-        return configured
-    if parsed.scheme not in ("http", "https") or parsed.hostname != "openapi.seoul.go.kr":
-        raise ApiError("bike_api URL은 openapi.seoul.go.kr의 요청 URL이어야 합니다.")
-
-    segments = [unquote(segment) for segment in parsed.path.split("/") if segment]
-    if len(segments) < 5 or segments[1] != "json" or segments[2] not in ("bikeList", "bikeListHist"):
-        raise ApiError("bike_api URL에서 서울 API 인증키를 찾을 수 없습니다.")
-    return segments[0]
-
-
-def parse_int(value):
-    try:
-        return int(float(str(value).replace(",", "")))
-    except (OverflowError, TypeError, ValueError):
-        return None
-
-
-def parse_float(value):
-    try:
-        parsed = float(str(value).replace(",", ""))
-        return parsed if math.isfinite(parsed) else None
-    except (OverflowError, TypeError, ValueError):
-        return None
-
-
-def normalize_station(row):
-    known_fields = {
-        "stationId",
-        "stationName",
-        "stationLatitude",
-        "stationLongitude",
-        "rackTotCnt",
-        "parkingBikeTotCnt",
-        "shared",
-    }
-    return {
-        "id": str(row.get("stationId", "")),
-        "name": str(row.get("stationName", "이름 없는 대여소")),
-        "latitude": parse_float(row.get("stationLatitude")),
-        "longitude": parse_float(row.get("stationLongitude")),
-        "rackCount": parse_int(row.get("rackTotCnt")),
-        "bikeCount": parse_int(row.get("parkingBikeTotCnt")),
-        "shared": parse_float(row.get("shared")),
-        "extra": {key: value for key, value in row.items() if key not in known_fields},
-    }
 
 def fetch_hist_snapshot(api_key, hour):
     stocks = {}
@@ -349,6 +349,59 @@ def load_history_deltas(api_key):
     return current_hour, deltas
 
 
+def read_api_key():
+    configured = os.environ.get("bike_api", "").strip() or os.environ.get("SEOUL_API_KEY", "").strip()
+    if not configured:
+        return ""
+
+    parsed = urlsplit(configured)
+    if not parsed.scheme and not parsed.netloc:
+        return configured
+    if parsed.scheme not in ("http", "https") or parsed.hostname != "openapi.seoul.go.kr":
+        raise ApiError("bike_api URL은 openapi.seoul.go.kr의 요청 URL이어야 합니다.")
+
+    segments = [unquote(segment) for segment in parsed.path.split("/") if segment]
+    if len(segments) < 5 or segments[1] != "json" or segments[2] not in ("bikeList", "bikeListHist"):
+        raise ApiError("bike_api URL에서 서울 API 인증키를 찾을 수 없습니다.")
+    return segments[0]
+
+
+def parse_int(value):
+    try:
+        return int(float(str(value).replace(",", "")))
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def parse_float(value):
+    try:
+        parsed = float(str(value).replace(",", ""))
+        return parsed if math.isfinite(parsed) else None
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
+def normalize_station(row):
+    known_fields = {
+        "stationId",
+        "stationName",
+        "stationLatitude",
+        "stationLongitude",
+        "rackTotCnt",
+        "parkingBikeTotCnt",
+        "shared",
+    }
+    return {
+        "id": str(row.get("stationId", "")),
+        "name": str(row.get("stationName", "이름 없는 대여소")),
+        "latitude": parse_float(row.get("stationLatitude")),
+        "longitude": parse_float(row.get("stationLongitude")),
+        "rackCount": parse_int(row.get("rackTotCnt")),
+        "bikeCount": parse_int(row.get("parkingBikeTotCnt")),
+        "shared": parse_float(row.get("shared")),
+        "extra": {key: value for key, value in row.items() if key not in known_fields},
+    }
+
 
 def haversine_distance(latitude, longitude, other_latitude, other_longitude):
     earth_radius_km = 6371.0
@@ -476,59 +529,6 @@ def load_stations():
     page_size = SAMPLE_PAGE_SIZE if is_sample else PAGE_SIZE
     rows = fetch_all_rows(api_key, "bikeList", "rentBikeStatus", page_size, paginate=not is_sample)
     directory = {} if is_sample else load_station_directory(api_key)
-
-    stations = []
-    for row in rows:
-        station = normalize_station(row)
-        location = directory.get(station["id"], {})
-        station["district"] = location.get("district", "")
-        station["address"] = location.get("address", "")
-        if location.get("districtInferred"):
-            station["districtInferred"] = True
-        station["latitude"] = station["latitude"] if station["latitude"] is not None else location.get("latitude")
-        station["longitude"] = station["longitude"] if station["longitude"] is not None else location.get("longitude")
-        stations.append(station)
-
-    return {
-        "source": "sample" if is_sample else "live",
-        "fetchedAt": time.time(),
-        "totalCount": len(stations),
-        "stations": stations,
-    }
-
-
-def get_stations():
-    global cached_result, cache_expires_at, cached_stale_reason
-    now = time.monotonic()
-    with cache_lock:
-        if now < cache_expires_at:
-            if cached_result is not None:
-                return station_response()
-            raise ApiError("서울 API 재조회 대기 중이며 사용할 캐시가 없습니다.")
-
-        cache_expires_at = now + CACHE_SECONDS
-        try:
-            result = load_stations()
-        except QuotaExceeded:
-            cache_expires_at = time.monotonic() + CACHE_SECONDS
-            if cached_result is None:
-                raise
-            cached_stale_reason = "quota"
-            return station_response()
-        except (ApiError, URLError, TimeoutError, ValueError, OSError):
-            cache_expires_at = time.monotonic() + CACHE_SECONDS
-            if cached_result is None:
-                raise
-            cached_stale_reason = "error"
-            return station_response()
-
-        cached_result = result
-        cached_stale_reason = None
-        cache_expires_at = time.monotonic() + max(
-            0,
-            result["fetchedAt"] + CACHE_SECONDS - time.time(),
-        )
-        return station_response()
     history_hour = None
     deltas = {}
     if not is_sample:
@@ -541,6 +541,68 @@ def get_stations():
             )
             history_hour = None
 
+    stations = []
+    for row in rows:
+        station = normalize_station(row)
+        location = directory.get(station["id"], {})
+        station["district"] = location.get("district", "")
+        station["address"] = location.get("address", "")
+        if location.get("districtInferred"):
+            station["districtInferred"] = True
+        station["latitude"] = station["latitude"] if station["latitude"] is not None else location.get("latitude")
+        station["longitude"] = station["longitude"] if station["longitude"] is not None else location.get("longitude")
+        station["stock"] = {
+            "now": station["bikeCount"],
+            "delta1h": deltas.get(station["id"]),
+        }
+        stations.append(station)
+
+    return {
+        "source": "sample" if is_sample else "live",
+        "fetchedAt": time.time(),
+        "totalCount": len(stations),
+        "history_hour": history_hour,
+        "stations": stations,
+    }
+
+
+def get_stations_response():
+    global cached_result, cached_station_body, cached_gzip_station_body
+    global cache_expires_at, cached_stale_reason
+    now = time.monotonic()
+    with cache_lock:
+        if now < cache_expires_at:
+            if cached_result is not None:
+                return station_response(), cached_station_body, cached_gzip_station_body
+            raise ApiError("서울 API 재조회 대기 중이며 사용할 캐시가 없습니다.")
+
+        cache_expires_at = now + CACHE_SECONDS
+        try:
+            result = load_stations()
+        except QuotaExceeded:
+            cache_expires_at = time.monotonic() + CACHE_SECONDS
+            if cached_result is None:
+                raise
+            cached_stale_reason = "quota"
+            refresh_station_response_cache()
+            return station_response(), cached_station_body, cached_gzip_station_body
+        except (ApiError, URLError, TimeoutError, ValueError, OSError):
+            cache_expires_at = time.monotonic() + CACHE_SECONDS
+            if cached_result is None:
+                raise
+            cached_stale_reason = "error"
+            refresh_station_response_cache()
+            return station_response(), cached_station_body, cached_gzip_station_body
+
+        cached_result = result
+        cached_stale_reason = None
+        cache_expires_at = time.monotonic() + max(
+            0,
+            result["fetchedAt"] + CACHE_SECONDS - time.time(),
+        )
+        refresh_station_response_cache()
+        return station_response(), cached_station_body, cached_gzip_station_body
+
 
 def station_response():
     response = dict(cached_result)
@@ -551,29 +613,82 @@ def station_response():
     else:
         response.pop("stale", None)
         response.pop("staleReason", None)
-        station["stock"] = {
-            "now": station["bikeCount"],
-            "delta1h": deltas.get(station["id"]),
-        }
     return response
 
 
+def refresh_station_response_cache():
+    global cached_station_body, cached_gzip_station_body
+    cached_station_body = json.dumps(station_response(), ensure_ascii=False).encode("utf-8")
+    cached_gzip_station_body = (
+        gzip.compress(cached_station_body, mtime=0)
+        if len(cached_station_body) >= 1024
+        else None
+    )
+
+
+def get_stations():
+    return get_stations_response()[0]
+
+
 class Handler(BaseHTTPRequestHandler):
-    def send_json(self, status, payload):
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        "history_hour": history_hour,
+    def accepts_gzip(self):
+        encodings = self.headers.get("Accept-Encoding", "").split(",")
+        for encoding in encodings:
+            parts = [part.strip() for part in encoding.split(";")]
+            if parts[0].lower() != "gzip":
+                continue
+            quality = 1.0
+            for parameter in parts[1:]:
+                name, separator, value = parameter.partition("=")
+                if separator and name.strip().lower() == "q":
+                    try:
+                        quality = float(value.strip())
+                    except ValueError:
+                        quality = 0.0
+                    break
+            if quality > 0:
+                return True
+        return False
+
+    def send_body(self, status, body, content_type, gzip_body=None, no_store=False):
+        accepts_gzip = self.accepts_gzip()
+        use_gzip = accepts_gzip and gzip_body is not None
+        response_body = gzip_body if use_gzip else body
+
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(response_body)))
+        self.send_header("Vary", "Accept-Encoding")
+        if use_gzip:
+            self.send_header("Content-Encoding", "gzip")
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(response_body)
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        gzip_body = gzip.compress(body, mtime=0) if len(body) >= 1024 else None
+        self.send_body(
+            status,
+            body,
+            "application/json; charset=utf-8",
+            gzip_body=gzip_body,
+            no_store=True,
+        )
 
     def do_GET(self):
         if self.path == "/api/stations":
             try:
-                self.send_json(200, get_stations())
+                _, body, gzip_body = get_stations_response()
+                self.send_body(
+                    200,
+                    body,
+                    "application/json; charset=utf-8",
+                    gzip_body=gzip_body,
+                    no_store=True,
+                )
             except (ApiError, URLError, TimeoutError, ValueError, OSError) as error:
                 message = str(error) if isinstance(error, ApiError) else "서울 API에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요."
                 self.send_json(502, {"error": message, "fetchedAt": None, "nextFetchAt": None})
@@ -590,12 +705,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in static_files:
             file_name, content_type = static_files[self.path]
             body = (BASE_DIR / file_name).read_bytes()
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
+            gzip_body = gzip.compress(body, mtime=0) if len(body) >= 1024 else None
+            self.send_body(200, body, content_type, gzip_body=gzip_body)
             return
 
         self.send_error(404)
@@ -605,11 +716,25 @@ if __name__ == "__main__":
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "5500"))
     server = ThreadingHTTPServer((host, port), Handler)
-    print(f"따릉이 지도 실행 중: http://{host}:{port}")
-    print("bike_api 미설정 시 샘플 대여소 5개를 표시합니다.")
+    ngrok_process = None
+    ngrok_config_path = None
     try:
+        ngrok_process, ngrok_config_path = start_ngrok(port)
+        print(f"따릉이 지도 실행 중: https://{NGROK_DOMAIN}")
+        print(f"로컬 주소: http://{host}:{port}")
+        print("ngrok 터널을 종료하려면 Ctrl+C를 누르세요.")
+        print("bike_api 미설정 시 샘플 대여소 5개를 표시합니다.")
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if ngrok_process is not None and ngrok_process.poll() is None:
+            ngrok_process.terminate()
+            try:
+                ngrok_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ngrok_process.kill()
+                ngrok_process.wait()
+        if ngrok_config_path is not None:
+            ngrok_config_path.unlink(missing_ok=True)
         server.server_close()
