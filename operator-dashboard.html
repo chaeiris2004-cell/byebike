@@ -73,10 +73,6 @@
             </button>
           </div>
           <div class="filter-row">
-            <div class="segmented" role="group" aria-label="표시 지표">
-              <button type="button" data-metric="flow" class="active" aria-pressed="true">순증감</button>
-              <button type="button" data-metric="volume" aria-pressed="false">이용량</button>
-            </div>
             <label class="district-select-wrap">
               <span class="sr-only">자치구 필터</span>
               <select id="districtFilter" aria-label="자치구 필터">
@@ -93,10 +89,10 @@
           <div class="active-filter" id="activeFilter" hidden></div>
         </section>
 
-        <section class="summary-block" aria-label="시간대별 순증감 및 이용량 요약">
+        <section class="summary-block" aria-label="시간대별 순증감 및 재고 요약">
           <div class="summary-heading">
             <h2>지표 요약</h2>
-            <small class="demo-data-note" id="demoDataNote" hidden>데모 데이터 · 순증감, 이용량, 예상 재고는 임의 생성값</small>
+            <small class="demo-data-note" id="demoDataNote" hidden>데모 데이터 · 순증감, 예상 재고는 임의 생성값</small>
             <span id="summaryScope">서울 전체</span>
           </div>
           <div class="data-error" id="dataError" hidden>

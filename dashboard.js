@@ -27,10 +27,9 @@ const state = {
   source: 'live',
   demoForecasts: false,
   risk: 'all',
-  metric: 'flow',
   flowFilter: 'all',
   district: '',
-  horizon: 'h1',
+  horizon: 'now',
   sortKey: 'h1',
   sortDir: 'desc',
   page: 1,
@@ -248,7 +247,7 @@ function filteredTableStations() {
 }
 
 function stationMatchesFlowFilter(station) {
-  if (state.metric !== 'flow' || state.flowFilter === 'all') return true;
+  if (state.flowFilter === 'all') return true;
   return ['h1', 'h2', 'h3'].some((key) => state.flowFilter === 'out'
     ? station.flow[key] < 0
     : station.flow[key] > 0);
@@ -267,18 +266,17 @@ function sortedRows() {
   rows.sort((left, right) => {
     const nameOrder = compareStationNames(left, right);
     if (state.sortKey === 'stationName') return state.sortDir === 'asc' ? nameOrder : -nameOrder;
-    const metric = state.metric === 'flow' ? 'flow' : 'volume';
-    const leftRaw = left[metric][state.sortKey];
-    const rightRaw = right[metric][state.sortKey];
+    const leftRaw = state.sortKey === 'now' ? left.stock.now : left.flow[state.sortKey];
+    const rightRaw = state.sortKey === 'now' ? right.stock.now : right.flow[state.sortKey];
     const leftValue = Number.isFinite(leftRaw)
-      && (state.metric !== 'flow' || state.flowFilter === 'all'
+      && (state.sortKey === 'now' || state.flowFilter === 'all'
         || (state.flowFilter === 'out' ? leftRaw < 0 : leftRaw > 0))
-      ? state.metric === 'flow' ? Math.abs(leftRaw) : leftRaw
+      ? state.sortKey === 'now' ? leftRaw : Math.abs(leftRaw)
       : null;
     const rightValue = Number.isFinite(rightRaw)
-      && (state.metric !== 'flow' || state.flowFilter === 'all'
+      && (state.sortKey === 'now' || state.flowFilter === 'all'
         || (state.flowFilter === 'out' ? rightRaw < 0 : rightRaw > 0))
-      ? state.metric === 'flow' ? Math.abs(rightRaw) : rightRaw
+      ? state.sortKey === 'now' ? rightRaw : Math.abs(rightRaw)
       : null;
     if ((leftValue === null) !== (rightValue === null)) return leftValue === null ? 1 : -1;
     if (leftValue === null) return nameOrder;
@@ -308,11 +306,12 @@ function updateSortHeaders() {
     sortSummary.textContent = `정렬: 대여소명 ${state.sortDir === 'asc' ? '가나다순' : '역순'}`;
     return;
   }
-  const label = state.sortKey === 'now' ? '현재' : `+${state.sortKey.slice(1)}h`;
-  const measure = state.metric === 'volume'
-    ? '이용량'
+  const label = state.sortKey === 'now' ? '현재 재고' : `+${state.sortKey.slice(1)}h`;
+  const measure = state.sortKey === 'now'
+    ? '재고'
     : state.flowFilter === 'all' ? '순증감 절대값' : state.flowFilter === 'out' ? '감소량' : '증가량';
-  sortSummary.textContent = `정렬: ${label} · ${measure} ${state.sortDir === 'desc' ? '큰 순' : '작은 순'} (단위: 대/시간)`;
+  const unit = state.sortKey === 'now' ? '대' : '대/시간';
+  sortSummary.textContent = `정렬: ${label} · ${measure} ${state.sortDir === 'desc' ? '큰 순' : '작은 순'} (단위: ${unit})`;
 }
 
 function sortBy(key) {
@@ -440,7 +439,6 @@ function updateFilterSummary() {
     const units = cell.querySelector('.summary-units');
     count.replaceChildren();
     units.replaceChildren();
-    cell.classList.toggle('volume-summary', state.metric === 'volume');
     if (state.initialLoadFailed) {
       count.append(textNode('span', '—'));
       units.append(textNode('span', '데이터 조회 실패'));
@@ -475,47 +473,42 @@ function updateFilterSummary() {
     };
 
     if (key === 'now') {
-      count.append(textNode('span', '—'));
-      cell.title = '현재 시점의 순증감과 이용량은 제공되지 않습니다.';
+      const stocks = scopeStations.map((station) => station.stock.now).filter(Number.isFinite);
+      const totalStock = stocks.reduce((sum, stock) => sum + stock, 0);
+      appendAmount(count, '재고 합계', totalStock);
+      units.append(
+        textNode('span', '대여소 평균 '),
+        textNode('span', stocks.length
+          ? (totalStock / stocks.length).toLocaleString('ko-KR', { maximumFractionDigits: 1 })
+          : '—'),
+        textNode('small', '(대)')
+      );
+      cell.title = `${stocks.length.toLocaleString('ko-KR')}개 대여소의 현재 재고 집계`;
       continue;
     }
 
-    if (state.metric === 'volume') {
-      const values = scopeStations.map((station) => station.volume[key]).filter(Number.isFinite);
-      const total = values.reduce((sum, value) => sum + value, 0);
-      const average = values.length ? total / values.length : null;
-      appendAmount(count, '합계', total, 'neutral');
-      units.append(
-        textNode('span', '대여소 평균 '),
-        textNode('span', average === null ? '—' : average.toLocaleString('ko-KR', { maximumFractionDigits: 1 })),
-        textNode('small', '(대)')
-      );
-      cell.title = `${values.length.toLocaleString('ko-KR')}개 대여소의 이용량 집계`;
+    const flows = scopeStations.map((station) => station.flow[key]).filter(Number.isFinite);
+    const decreases = flows.filter((flow) => flow < 0);
+    const increases = flows.filter((flow) => flow > 0);
+    const decreaseTotal = decreases.reduce((sum, flow) => sum + flow, 0);
+    const increaseTotal = increases.reduce((sum, flow) => sum + flow, 0);
+    const net = flows.reduce((sum, flow) => sum + flow, 0);
+    if (state.flowFilter !== 'in') appendCountLine('감소', decreases.length, 'shortage');
+    if (state.flowFilter !== 'out') appendCountLine('증가', increases.length, 'surplus');
+    if (state.flowFilter === 'out') {
+      appendAmount(units, '합계', decreaseTotal, 'shortage');
+    } else if (state.flowFilter === 'in') {
+      appendAmount(units, '합계', increaseTotal, 'surplus');
     } else {
-      const flows = scopeStations.map((station) => station.flow[key]).filter(Number.isFinite);
-      const decreases = flows.filter((flow) => flow < 0);
-      const increases = flows.filter((flow) => flow > 0);
-      const decreaseTotal = decreases.reduce((sum, flow) => sum + flow, 0);
-      const increaseTotal = increases.reduce((sum, flow) => sum + flow, 0);
-      const net = flows.reduce((sum, flow) => sum + flow, 0);
-      if (state.flowFilter !== 'in') appendCountLine('감소', decreases.length, 'shortage');
-      if (state.flowFilter !== 'out') appendCountLine('증가', increases.length, 'surplus');
-      if (state.flowFilter === 'out') {
-        appendAmount(units, '합계', decreaseTotal, 'shortage');
-      } else if (state.flowFilter === 'in') {
-        appendAmount(units, '합계', increaseTotal, 'surplus');
-      } else {
-        appendAmount(units, '순합계', net, net < 0 ? 'shortage' : net > 0 ? 'surplus' : 'neutral');
-      }
-      cell.title = `감소 ${decreases.length.toLocaleString('ko-KR')}곳, 증가 ${increases.length.toLocaleString('ko-KR')}곳 · 감소 합계 ${decreaseTotal.toLocaleString('ko-KR')}대 · 증가 합계 ${increaseTotal.toLocaleString('ko-KR')}대`;
+      appendAmount(units, '순합계', net, net < 0 ? 'shortage' : net > 0 ? 'surplus' : 'neutral');
     }
+    cell.title = `감소 ${decreases.length.toLocaleString('ko-KR')}곳, 증가 ${increases.length.toLocaleString('ko-KR')}곳 · 감소 합계 ${decreaseTotal.toLocaleString('ko-KR')}대 · 증가 합계 ${increaseTotal.toLocaleString('ko-KR')}대`;
   }
 }
 
 function createStockCell(station, horizon) {
   const cell = document.createElement('td');
   const flow = station.flow[horizon];
-  const volume = station.volume[horizon];
   const stock = station.stock[horizon];
   const direction = horizon === 'h1' ? '현재→1시간 뒤'
     : horizon === 'h2' ? '1→2시간 뒤'
@@ -526,22 +519,20 @@ function createStockCell(station, horizon) {
     : flow > 0 ? `반납이 대여보다 ${flow.toLocaleString('ko-KR')}대 많을 것으로 예측`
       : flow < 0 ? `반납이 대여보다 ${Math.abs(flow).toLocaleString('ko-KR')}대 적을 것으로 예측`
         : '반납과 대여가 같을 것으로 예측';
-  const description = state.metric === 'flow'
-    ? horizon === 'now'
-      ? `현재 순증감은 과거 스냅샷이 없어 제공되지 않습니다 · 예상 재고 ${formatNumber(stock)}대 / 거치대 ${formatNumber(station.rackTotCnt)}대`
-      : `${direction} 동안 ${flowDescription} · 이용량 ${formatNumber(volume)}대 · 예상 재고 ${formatNumber(stock)}대 / 거치대 ${formatNumber(station.rackTotCnt)}대`
-    : `${direction} 이용량 ${formatNumber(volume)}대 · 예상 재고 ${formatNumber(stock)}대 / 거치대 ${formatNumber(station.rackTotCnt)}대`;
+  const description = horizon === 'now'
+    ? `현재 재고 ${formatNumber(stock)}대 / 거치대 ${formatNumber(station.rackTotCnt)}대`
+    : `${direction} 동안 ${flowDescription} · 예상 재고 ${formatNumber(stock)}대 / 거치대 ${formatNumber(station.rackTotCnt)}대`;
   const fullDescription = overCapacity ? `${description} · 재고가 거치대 수를 초과했습니다` : description;
   cell.title = fullDescription;
   cell.setAttribute('aria-label', fullDescription);
 
   const wrapper = document.createElement('div');
   wrapper.className = 'stock-cell';
-  const primaryText = state.metric === 'flow'
-    ? Number.isFinite(flow) ? flow > 0 ? `+${flow.toLocaleString('ko-KR')}` : flow < 0 ? `−${Math.abs(flow).toLocaleString('ko-KR')}` : '0' : '—'
-    : Number.isFinite(volume) ? volume.toLocaleString('ko-KR') : '—';
+  const primaryText = horizon === 'now'
+    ? formatNumber(stock)
+    : Number.isFinite(flow) ? flow > 0 ? `+${flow.toLocaleString('ko-KR')}` : flow < 0 ? `−${Math.abs(flow).toLocaleString('ko-KR')}` : '0' : '—';
   const status = textNode('span', primaryText);
-  status.className = `stock-primary ${state.metric === 'volume' ? 'volume' : flow < 0 ? 'shortage' : flow > 0 ? 'surplus' : 'neutral'}`;
+  status.className = `stock-primary ${horizon === 'now' ? 'neutral' : flow < 0 ? 'shortage' : flow > 0 ? 'surplus' : 'neutral'}`;
 
   const details = document.createElement('span');
   details.className = 'stock-details';
@@ -551,7 +542,8 @@ function createStockCell(station, horizon) {
   divider.className = 'stock-capacity';
   const unit = textNode('span', '(대)');
   unit.className = 'stock-unit';
-  details.append(stockValueNode, divider, unit);
+  if (horizon !== 'now') details.append(stockValueNode);
+  details.append(divider, unit);
   wrapper.append(status, details);
   cell.append(wrapper);
   return cell;
@@ -752,23 +744,9 @@ function renderDashboard(options = {}) {
 }
 
 function syncHorizonControls() {
-  if (state.horizon === 'now') state.horizon = 'h1';
   document.querySelectorAll('[data-horizon]').forEach((button) => {
-    const unavailable = button.dataset.horizon === 'now';
-    button.disabled = unavailable;
-    button.title = unavailable ? '실측 이력 축적 후 제공' : '';
     button.classList.toggle('active', button.dataset.horizon === state.horizon);
   });
-}
-
-function syncMetricControls() {
-  document.querySelectorAll('[data-metric]').forEach((button) => {
-    const active = button.dataset.metric === state.metric;
-    button.classList.toggle('active', active);
-    button.setAttribute('aria-pressed', String(active));
-  });
-  const flowFilterGroup = document.getElementById('flowFilterGroup');
-  if (flowFilterGroup) flowFilterGroup.hidden = state.metric !== 'flow';
 }
 
 function updateActiveFilter() {
@@ -808,16 +786,16 @@ function stationGroups(stations) {
 }
 
 function mapMetricValue(station) {
-  return state.metric === 'flow' ? station.flow[state.horizon] : station.volume[state.horizon];
+  return state.horizon === 'now' ? station.stock.now : station.flow[state.horizon];
 }
 
 function districtRisk(stations) {
   const validStations = stations.filter((station) => Number.isFinite(mapMetricValue(station)));
-  if (state.metric === 'volume') {
+  if (state.horizon === 'now') {
     return {
       total: validStations.length,
       amount: validStations.reduce((sum, station) => sum + mapMetricValue(station), 0),
-      color: 'volume',
+      color: 'inventory',
       dominantRatio: 0
     };
   }
@@ -850,9 +828,9 @@ function makeDistrictBubble(district, stations, metrics, diameter, intensity) {
   content.append(textNode('strong', district));
   const subline = `${metrics.amount.toLocaleString('ko-KR')} (대)`;
   content.append(textNode('span', subline));
-  content.title = state.metric === 'flow'
-    ? `감소 ${metrics.decreaseCount} / 증가 ${metrics.increaseCount} (곳) · 절댓값 합 ${metrics.amount.toLocaleString('ko-KR')} (대)`
-    : `이용량 합 ${metrics.amount.toLocaleString('ko-KR')} (대) · 대여소 ${metrics.total}곳`;
+  content.title = state.horizon === 'now'
+    ? `현재 재고 합 ${metrics.amount.toLocaleString('ko-KR')}대 · 대여소 ${metrics.total}곳`
+    : `감소 ${metrics.decreaseCount} / 증가 ${metrics.increaseCount} (곳) · 절댓값 합 ${metrics.amount.toLocaleString('ko-KR')} (대)`;
   content.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
@@ -901,12 +879,16 @@ function markerImageFor(station) {
   const height = selected ? Math.round(markerBaseSize * 54 / 28) : Math.round(regularSize * 36 / 28);
   const anchor = Math.round(width / 2);
   const palette = getComputedStyle(document.documentElement);
-  const color = state.metric === 'volume'
+  const color = state.horizon === 'now'
     ? palette.getPropertyValue('--ink').trim()
     : !Number.isFinite(metric) || metric === 0
       ? palette.getPropertyValue('--normal').trim()
       : palette.getPropertyValue(metric < 0 ? '--shortage' : '--surplus').trim();
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 28 36"><path d="M14 1C6.82 1 1 6.82 1 14c0 9.5 13 21 13 21s13-11.5 13-21C27 6.82 21.18 1 14 1Z" fill="${color}" stroke="white" stroke-width="2"/><circle cx="14" cy="14" r="4" fill="white"/></svg>`;
+  const currentStock = Number.isFinite(station.stock.now) ? String(station.stock.now) : '—';
+  const currentLabel = state.horizon === 'now'
+    ? `<text x="14" y="16.5" text-anchor="middle" fill="${color}" font-family="sans-serif" font-size="${currentStock.length > 2 ? 5 : 7}" font-weight="700">${currentStock}</text>`
+    : '<circle cx="14" cy="14" r="4" fill="white"/>';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 28 36"><path d="M14 1C6.82 1 1 6.82 1 14c0 9.5 13 21 13 21s13-11.5 13-21C27 6.82 21.18 1 14 1Z" fill="${color}" stroke="white" stroke-width="2"/>${currentLabel}</svg>`;
   return new kakao.maps.MarkerImage(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`, new kakao.maps.Size(width, height), {
     offset: new kakao.maps.Point(anchor, height)
   });
@@ -931,7 +913,9 @@ function getMarker(station) {
   if (!marker) {
     marker = new kakao.maps.Marker({
       position: new kakao.maps.LatLng(station.lat, station.lon),
-      title: station.stationName,
+      title: state.horizon === 'now'
+        ? `${station.stationName} · 현재 재고 ${formatStock(station.stock.now)}대`
+        : station.stationName,
       image: markerImageFor(station),
       zIndex: station.stationId === state.selectedStationId ? 10 : 0,
       clickable: true
@@ -945,6 +929,9 @@ function getMarker(station) {
   } else {
     marker.setPosition(new kakao.maps.LatLng(station.lat, station.lon));
     marker.setImage(markerImageFor(station));
+    marker.setTitle(state.horizon === 'now'
+      ? `${station.stationName} · 현재 재고 ${formatStock(station.stock.now)}대`
+      : station.stationName);
   }
   marker.setZIndex(station.stationId === state.selectedStationId ? 10 : 0);
   return marker;
@@ -1037,7 +1024,7 @@ function renderMapLayers() {
             Math.sqrt(metrics.amount / maxAmount) * config.map.districtBubbleMaxDiameter))
         : config.map.districtBubbleMinDiameter;
       const diameter = baseDiameter * bubbleScale;
-      const intensity = state.metric === 'volume'
+      const intensity = state.horizon === 'now'
         ? 0.3
         : metrics.decreaseCount === metrics.increaseCount
           ? 0.3
@@ -1066,7 +1053,7 @@ function renderMapLayers() {
     stations.filter((station) => station.stationId !== state.selectedStationId)
   );
   showSelectedStation();
-  elements.mapStatus.textContent = `${visibleMarkers.length.toLocaleString('ko-KR')}개 대여소 · 현재 화면`;
+  elements.mapStatus.textContent = `${visibleMarkers.length.toLocaleString('ko-KR')}개 대여소 · ${state.horizon === 'now' ? '현재 재고' : '현재 화면'}`;
 }
 
 function refreshPointVisibility() {
@@ -1190,7 +1177,6 @@ function buildCsv(rows) {
   const columns = [
     ['stationId', '대여소ID'], ['stationName', '대여소명'], ['gu', '자치구'], ['rackTotCnt', '거치대'],
     ['now', '현재 재고'], ['flowH1', '순증감 +1h'], ['flowH2', '순증감 +2h'], ['flowH3', '순증감 +3h'],
-    ['volumeH1', '이용량 +1h'], ['volumeH2', '이용량 +2h'], ['volumeH3', '이용량 +3h'],
     ['stockH1', '예상 재고 +1h'], ['stockH2', '예상 재고 +2h'], ['stockH3', '예상 재고 +3h']
   ];
   const escape = (value) => `"${String(value ?? '').replaceAll('"', '""')}"`;
@@ -1200,7 +1186,6 @@ function buildCsv(rows) {
       stationId: station.stationId, stationName: station.stationName, gu: station.gu, rackTotCnt: station.rackTotCnt,
       now: station.stock.now,
       flowH1: station.flow.h1, flowH2: station.flow.h2, flowH3: station.flow.h3,
-      volumeH1: station.volume.h1, volumeH2: station.volume.h2, volumeH3: station.volume.h3,
       stockH1: station.stock.h1, stockH2: station.stock.h2, stockH3: station.stock.h3
     };
     lines.push(columns.map(([key]) => escape(record[key])).join(','));
@@ -1295,9 +1280,7 @@ async function loadData({ force = false } = {}) {
     elements.dataError.hidden = true;
     elements.retryLoad.disabled = false;
     state.risk = 'all';
-    if (state.horizon === 'now') state.horizon = 'h1';
     syncHorizonControls();
-    syncMetricControls();
     state.demoForecasts = config.demoForecasts && state.allStations.some((station) => station.forecastSource === 'demo');
     fillDistrictSelect();
     elements.districtFilter.value = state.district;
@@ -1397,7 +1380,6 @@ function showMapUnavailable() {
 
 function bindControls() {
   syncHorizonControls();
-  syncMetricControls();
   elements.demoDataNote.hidden = !config.demoForecasts;
   elements.refreshButton.addEventListener('click', () => loadData({ force: true }));
   elements.retryLoad.addEventListener('click', () => loadData({ force: true }));
@@ -1409,15 +1391,6 @@ function bindControls() {
   });
   elements.clearDistrict.addEventListener('click', () => {
     clearDistrictFilter();
-  });
-  document.querySelectorAll('[data-metric]').forEach((button) => {
-    button.addEventListener('click', () => {
-      state.metric = button.dataset.metric;
-      if (state.horizon === 'now') state.horizon = 'h1';
-      syncMetricControls();
-      syncHorizonControls();
-      renderListForCriteriaChange();
-    });
   });
   document.querySelectorAll('[data-flow-filter]').forEach((button) => {
     button.addEventListener('click', () => {
@@ -1432,7 +1405,6 @@ function bindControls() {
   });
   document.querySelectorAll('[data-horizon]').forEach((button) => {
     button.addEventListener('click', () => {
-      if (button.dataset.horizon === 'now') return;
       state.horizon = button.dataset.horizon;
       syncHorizonControls();
       renderMapLayers();
