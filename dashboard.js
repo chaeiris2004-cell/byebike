@@ -13,6 +13,10 @@ const horizons = [
 ];
 const state = {
   allStations: [],
+  liveStations: [],
+  scenarioData: null,
+  scenarioMatchReported: false,
+  scenario: null,
   baseTime: null,
   historyHour: null,
   fetchedAt: null,
@@ -51,6 +55,7 @@ const elements = {
   baseTime: document.getElementById('baseTime'),
   dataMode: document.getElementById('dataMode'),
   dataFreshness: document.getElementById('dataFreshness'),
+  scenarioBadge: document.getElementById('scenarioBadge'),
   refreshButton: document.getElementById('refreshButton'),
   refreshCountdown: document.getElementById('refreshCountdown'),
   search: document.getElementById('stationSearch'),
@@ -59,6 +64,18 @@ const elements = {
   clearDistrict: document.getElementById('clearDistrict'),
   activeFilter: document.getElementById('activeFilter'),
   summaryScope: document.getElementById('summaryScope'),
+  summaryGrid: document.getElementById('summaryGrid'),
+  scenarioSummary: document.getElementById('scenarioSummary'),
+  scenarioSpreadRatio: document.getElementById('scenarioSpreadRatio'),
+  scenarioShortage: document.getElementById('scenarioShortage'),
+  scenarioSummaryNote: document.getElementById('scenarioSummaryNote'),
+  scenarioSettings: document.getElementById('scenarioSettings'),
+  scenarioOptionControl: document.getElementById('scenarioOptionControl'),
+  scenarioOptionSelect: document.getElementById('scenarioOptionSelect'),
+  scenarioSlotSelect: document.getElementById('scenarioSlotSelect'),
+  scenarioDeltaHeader: document.getElementById('scenarioDeltaHeader'),
+  scenarioDeltaLabel: document.getElementById('scenarioDeltaLabel'),
+  riskTable: document.querySelector('.risk-table'),
   demoDataNote: document.getElementById('demoDataNote'),
   dataError: document.getElementById('dataError'),
   retryLoad: document.getElementById('retryLoad'),
@@ -97,6 +114,158 @@ function coordinateValue(value) {
 
 function flowValue(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function getStationNumber(station) {
+  const match = String(station?.stationName ?? '').match(/^\s*(\d+)\./);
+  return match ? match[1] : null;
+}
+
+function getScenarioStationData(station, frame) {
+  const stationNumber = getStationNumber(station);
+  return stationNumber ? frame?.[stationNumber] ?? null : null;
+}
+
+function reportScenarioStationMatches() {
+  if (!state.scenarioData || !state.liveStations.length || state.scenarioMatchReported) return;
+  const frames = Object.values(state.scenarioData.frames || {});
+  const matchedCount = state.liveStations.filter((station) =>
+    frames.some((frame) => getScenarioStationData(station, frame))
+  ).length;
+  console.info(`Scenario station match: ${matchedCount}/${state.liveStations.length}`);
+  state.scenarioMatchReported = true;
+}
+
+async function loadScenarioData() {
+  try {
+    const response = await fetch('/scenario-data.json');
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    state.scenarioData = await response.json();
+    reportScenarioStationMatches();
+    syncScenarioControls();
+  } catch (error) {
+    console.warn('Scenario data could not be loaded:', error);
+  }
+}
+
+function getScenarioDefinition(scenarioId) {
+  return state.scenarioData?.scenarios?.find((scenario) => scenario.id === scenarioId) || null;
+}
+
+function getScenarioFrameKey() {
+  const { id, option, slot } = state.scenario;
+  return `${id}|${option}|${slot}`;
+}
+
+function buildScenarioStations() {
+  if (!state.scenario || !state.scenarioData) return [];
+  const key = getScenarioFrameKey();
+  const frame = state.scenarioData.frames?.[key];
+  if (!frame) {
+    console.warn(`Scenario frame not found: ${key}`);
+    return [];
+  }
+
+  const frameByStationId = new Map();
+  const stations = [];
+  for (const station of state.liveStations) {
+    const frameStation = getScenarioStationData(station, frame);
+    if (!frameStation) continue;
+    const deltas = state.scenario.view === 'base' ? frameStation.base : frameStation.scn;
+    const flow = { h1: deltas?.[0] ?? null, h2: deltas?.[1] ?? null, h3: deltas?.[2] ?? null };
+    stations.push({
+      stationId: station.stationId,
+      stationName: station.stationName,
+      gu: station.gu,
+      lat: station.lat,
+      lon: station.lon,
+      rackTotCnt: station.rackTotCnt,
+      stock: { now: frameStation.stock0 },
+      flow,
+      volume: {
+        h1: Number.isFinite(flow.h1) ? Math.abs(flow.h1) : null,
+        h2: Number.isFinite(flow.h2) ? Math.abs(flow.h2) : null,
+        h3: Number.isFinite(flow.h3) ? Math.abs(flow.h3) : null
+      }
+    });
+    frameByStationId.set(station.stationId, frameStation);
+  }
+
+  const projectedStations = toDashboardData({ stations }, { allowDemoForecasts: false }).stations;
+  for (const station of projectedStations) {
+    station.scenarioFrame = frameByStationId.get(station.stationId);
+  }
+  return projectedStations;
+}
+
+function syncScenarioControls() {
+  const ready = Boolean(state.scenarioData && state.liveStations.length);
+  document.querySelectorAll('[data-scenario-choice]').forEach((button) => {
+    const choice = button.dataset.scenarioChoice;
+    button.classList.toggle('active', state.scenario ? choice === state.scenario.id : choice === 'baseline');
+    button.disabled = choice !== 'baseline' && !ready;
+  });
+
+  const definition = state.scenario ? getScenarioDefinition(state.scenario.id) : null;
+  const options = definition?.options || [];
+  const slots = state.scenarioData?.slots || [];
+  elements.scenarioSettings.hidden = !state.scenario;
+  elements.scenarioOptionControl.hidden = !state.scenario || options.length <= 1;
+  elements.scenarioOptionSelect.replaceChildren(
+    ...options.map((option) => new Option(option.label, option.id))
+  );
+  elements.scenarioSlotSelect.replaceChildren(
+    ...slots.map((slot) => new Option(slot.label, slot.id))
+  );
+  if (state.scenario) {
+    elements.scenarioOptionSelect.value = state.scenario.option;
+    elements.scenarioSlotSelect.value = state.scenario.slot;
+  }
+  document.querySelectorAll('[data-scenario-view]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.scenarioView === (state.scenario?.view || 'scn'));
+  });
+}
+
+function selectScenario(scenarioId) {
+  if (scenarioId !== 'baseline' && (!state.scenarioData || !state.liveStations.length)) return;
+  if (scenarioId === 'baseline') {
+    state.scenario = null;
+    state.allStations = state.liveStations;
+    fillDistrictSelect();
+    elements.districtFilter.value = state.district;
+  } else {
+    const definition = getScenarioDefinition(scenarioId);
+    if (!definition) return;
+    const previousSlot = state.scenario?.slot;
+    const slots = state.scenarioData.slots || [];
+    state.scenario = {
+      id: scenarioId,
+      option: definition.options[0]?.id || '',
+      slot: slots.some((slot) => slot.id === previousSlot)
+        ? previousSlot
+        : slots[0]?.id || '',
+      view: 'scn'
+    };
+    state.allStations = buildScenarioStations();
+  }
+  renderScenarioSelection();
+}
+
+function renderScenarioSelection() {
+  state.allStations = state.scenario ? buildScenarioStations() : state.liveStations;
+  state.selectedStationId = '';
+  closeStationInfo();
+  state.page = 1;
+  syncScenarioControls();
+  updateDataStatus();
+  updateRefreshButton();
+  renderDashboard();
+  updateScenarioMapStatus();
+}
+
+function updateScenarioMapStatus() {
+  if (!state.scenario) return;
+  elements.mapStatus.textContent = `시나리오 ${state.allStations.length.toLocaleString('ko-KR')}곳 표시(전체 ${state.liveStations.length.toLocaleString('ko-KR')}곳 중)`;
 }
 
 function seededUnit(seed, intervalIndex, salt) {
@@ -142,7 +311,7 @@ function warnInvalidFlowData(stations) {
   }
 }
 
-function toDashboardData(payload) {
+function toDashboardData(payload, { allowDemoForecasts = true } = {}) {
   const rawStations = Array.isArray(payload.stations) ? payload.stations : [];
   const stations = rawStations.map((raw) => {
     const rawStock = raw.stock || {};
@@ -166,7 +335,7 @@ function toDashboardData(payload) {
       h2: flowValue(rawVolume.h2),
       h3: flowValue(rawVolume.h3)
     };
-    if (config.demoForecasts) {
+    if (config.demoForecasts && allowDemoForecasts) {
       const missingIntervals = ['h1', 'h2', 'h3'].some((key) => flow[key] === null && volume[key] === null);
       if (missingIntervals) {
         const demo = makeDemoFlow(stationId, rackTotCnt, stockNow);
@@ -208,7 +377,7 @@ function toDashboardData(payload) {
       extra: raw.extra || {}
     };
   }).filter((station) => station.stationId);
-  if (config.demoForecasts) warnInvalidFlowData(stations);
+  if (config.demoForecasts && allowDemoForecasts) warnInvalidFlowData(stations);
 
   return {
     baseTime: payload.baseTime || (payload.fetchedAt ? new Date(payload.fetchedAt * 1000).toISOString() : new Date().toISOString()),
@@ -351,6 +520,21 @@ function renderListForCriteriaChange(render = renderDashboard) {
 }
 
 function updateDataStatus() {
+  const scenarioMode = Boolean(state.scenario);
+  elements.dataMode.hidden = scenarioMode;
+  elements.baseTime.hidden = scenarioMode;
+  elements.dataFreshness.hidden = scenarioMode;
+  elements.scenarioBadge.hidden = !scenarioMode;
+  if (scenarioMode) {
+    const baseDateLabel = state.scenarioData?.meta?.baseDateLabel || '기준일 미상';
+    const mockLabel = state.scenarioData?.meta?.isMock ? ' · MOCK 데이터' : '';
+    elements.scenarioBadge.textContent = `시나리오 재현 · 기준일 ${baseDateLabel} · 모델 추정값(실시간 아님)${mockLabel}`;
+    elements.forecastNote.textContent = '모델 추정값(실시간 아님)';
+    elements.forecastNote.classList.add('forecast-note');
+    updateRefreshButton();
+    return;
+  }
+  elements.refreshButton.hidden = false;
   const demo = state.demoForecasts;
   elements.dataMode.textContent = state.source === 'sample' ? '샘플 재고' : '실시간 재고';
   elements.dataMode.classList.toggle('demo', demo || state.source === 'sample');
@@ -376,6 +560,7 @@ function showInitialLoadFailure() {
 }
 
 function updateDataAge() {
+  if (state.scenario) return;
   if (!Number.isFinite(state.fetchedAt)) return;
   if (state.refreshFailed) {
     const lastDataTime = formatTime(state.fetchedAt * 1000);
@@ -406,6 +591,8 @@ function updateDataAge() {
 }
 
 function updateRefreshButton() {
+  elements.refreshButton.hidden = Boolean(state.scenario);
+  if (state.scenario) return;
   const remaining = Number.isFinite(state.nextFetchAt)
     ? Math.max(0, Math.ceil(state.nextFetchAt - Date.now() / 1000))
     : 0;
@@ -432,6 +619,30 @@ function fillDistrictSelect() {
 function updateFilterSummary() {
   const scopeStations = stationsForSummary();
   const totalCount = scopeStations.length;
+  if (state.scenario) {
+    const key = getScenarioFrameKey();
+    const summary = state.scenarioData?.summary?.[key];
+    const scenarioDefinition = getScenarioDefinition(state.scenario.id);
+    const slot = state.scenarioData?.slots?.find((item) => item.id === state.scenario.slot);
+    elements.summaryGrid.hidden = true;
+    elements.scenarioSummary.hidden = false;
+    elements.summaryScope.textContent = `${scenarioDefinition?.label || state.scenario.id} · ${slot?.label || state.scenario.slot}`;
+    elements.scenarioSpreadRatio.textContent = Number.isFinite(summary?.spreadRatio)
+      ? summary.spreadRatio.toLocaleString('ko-KR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+      : '-';
+    const before = Number.isFinite(summary?.shortageBefore)
+      ? `${summary.shortageBefore.toLocaleString('ko-KR', { maximumFractionDigits: 1 })}%`
+      : '-';
+    const after = Number.isFinite(summary?.shortageAfter)
+      ? `${summary.shortageAfter.toLocaleString('ko-KR', { maximumFractionDigits: 1 })}%`
+      : '-';
+    elements.scenarioShortage.textContent = `${before} → ${after}`;
+    elements.scenarioSummaryNote.textContent = summary?.note || '';
+    elements.scenarioSummaryNote.hidden = !summary?.note;
+    return;
+  }
+  elements.summaryGrid.hidden = false;
+  elements.scenarioSummary.hidden = true;
   elements.summaryScope.textContent = state.district || '서울 전체';
   for (const { key } of horizons) {
     const cell = document.querySelector(`[data-summary="${key}"]`);
@@ -546,6 +757,28 @@ function createStockCell(station, horizon) {
   details.append(divider, unit);
   wrapper.append(status, details);
   cell.append(wrapper);
+  return cell;
+}
+
+function createScenarioDeltaCell(station) {
+  const cell = document.createElement('td');
+  const frame = station.scenarioFrame;
+  const index = state.horizon === 'now' ? -1 : Number(state.horizon.slice(1)) - 1;
+  const value = index < 0
+    ? 0
+    : frame && Number.isFinite(frame.scn?.[index]) && Number.isFinite(frame.base?.[index])
+      ? frame.scn[index] - frame.base[index]
+      : null;
+  const formatted = Number.isFinite(value)
+    ? value === 0 ? '0' : `${value > 0 ? '+' : '−'}${Math.abs(value).toLocaleString('ko-KR', { maximumFractionDigits: 1 })}`
+    : '—';
+  const wrapper = document.createElement('div');
+  wrapper.className = 'stock-cell';
+  const amount = textNode('span', formatted);
+  amount.className = `stock-primary ${value < 0 ? 'shortage' : value > 0 ? 'surplus' : 'neutral'}`;
+  wrapper.append(amount, textNode('span', '대'));
+  cell.append(wrapper);
+  cell.title = '시나리오 순증감 − 평소 순증감';
   return cell;
 }
 
@@ -691,6 +924,11 @@ function handleEmptyMapClick() {
 
 function renderRows({ preservePage = false } = {}) {
   updateSortHeaders();
+  const scenarioMode = Boolean(state.scenario);
+  elements.riskTable.classList.toggle('scenario-mode', scenarioMode);
+  elements.scenarioDeltaHeader.hidden = !scenarioMode;
+  const horizonLabel = state.horizon === 'now' ? '현재' : `+${state.horizon.slice(1)}h`;
+  elements.scenarioDeltaLabel.textContent = `평소 대비 (${horizonLabel})`;
   const rows = sortedRows();
   const totalPages = Math.max(1, Math.ceil(rows.length / config.pageSize));
   if (!preservePage) state.page = Math.min(state.page, totalPages);
@@ -712,6 +950,7 @@ function renderRows({ preservePage = false } = {}) {
     nameCell.append(name, district);
     row.append(nameCell);
     for (const { key } of horizons) row.append(createStockCell(station, key));
+    if (scenarioMode) row.append(createScenarioDeltaCell(station));
     row.addEventListener('click', () => selectStation(station, { source: 'row' }));
     row.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' || event.key === ' ') {
@@ -977,7 +1216,10 @@ function mapMetricMaximumForStage(stations, stage) {
 }
 
 function renderMapLayers() {
-  if (!hasMapSdk() || !state.map || !state.clusterer) return;
+  if (!hasMapSdk() || !state.map || !state.clusterer) {
+    updateScenarioMapStatus();
+    return;
+  }
   const stage = mapStage();
   const stations = currentMapStations();
   state.mapMetricMaximum = mapMetricMaximumForStage(stations, stage);
@@ -1036,6 +1278,7 @@ function renderMapLayers() {
     }
     showSelectedStation();
     elements.mapStatus.textContent = `${state.district ? '자치구 범위' : '서울 전체'} · 자치구별 지표`;
+    updateScenarioMapStatus();
     return;
   }
 
@@ -1046,6 +1289,7 @@ function renderMapLayers() {
     state.clusterer.addMarkers(markers);
     showSelectedStation();
     elements.mapStatus.textContent = `${stations.length.toLocaleString('ko-KR')}개 대여소 · 클러스터 보기`;
+    updateScenarioMapStatus();
     return;
   }
 
@@ -1054,6 +1298,7 @@ function renderMapLayers() {
   );
   showSelectedStation();
   elements.mapStatus.textContent = `${visibleMarkers.length.toLocaleString('ko-KR')}개 대여소 · ${state.horizon === 'now' ? '현재 재고' : '현재 화면'}`;
+  updateScenarioMapStatus();
 }
 
 function refreshPointVisibility() {
@@ -1200,8 +1445,10 @@ function exportCsv() {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  const demoSuffix = config.demoForecasts ? 'demo-' : '';
-  link.download = `bikebike-flow-${demoSuffix}${new Date().toISOString().slice(0, 10)}.csv`;
+  const date = new Date().toISOString().slice(0, 10);
+  link.download = state.scenario
+    ? `scenario-${state.scenario.id}-${state.scenario.slot}-${date}.csv`
+    : `bikebike-flow-${config.demoForecasts ? 'demo-' : ''}${date}.csv`;
   link.click();
   URL.revokeObjectURL(url);
 }
@@ -1247,7 +1494,7 @@ function showToast(message) {
 }
 
 async function loadData({ force = false } = {}) {
-  if (state.isLoading) return;
+  if (state.scenario || state.isLoading) return;
   if (!force && Number.isFinite(state.nextFetchAt) && Date.now() / 1000 < state.nextFetchAt) return;
   state.isLoading = true;
   updateRefreshButton();
@@ -1264,7 +1511,8 @@ async function loadData({ force = false } = {}) {
     const payload = await response.json();
     if (!response.ok) throw new Error(payload.error || '대여소 데이터를 불러오지 못했습니다.');
     const dashboardData = toDashboardData(payload);
-    state.allStations = dashboardData.stations;
+    state.liveStations = dashboardData.stations;
+    reportScenarioStationMatches();
     state.baseTime = dashboardData.baseTime;
     state.historyHour = dashboardData.historyHour;
     state.fetchedAt = dashboardData.fetchedAt;
@@ -1281,7 +1529,9 @@ async function loadData({ force = false } = {}) {
     elements.retryLoad.disabled = false;
     state.risk = 'all';
     syncHorizonControls();
-    state.demoForecasts = config.demoForecasts && state.allStations.some((station) => station.forecastSource === 'demo');
+    state.demoForecasts = config.demoForecasts && state.liveStations.some((station) => station.forecastSource === 'demo');
+    state.allStations = state.scenario ? buildScenarioStations() : state.liveStations;
+    syncScenarioControls();
     fillDistrictSelect();
     elements.districtFilter.value = state.district;
     updateDataStatus();
@@ -1303,6 +1553,7 @@ async function loadData({ force = false } = {}) {
     if (state.map) {
       elements.mapStatus.textContent = `${stationsWithCoordinates.length.toLocaleString('ko-KR')}개 대여소 데이터`;
     }
+    updateScenarioMapStatus();
 
   } catch (error) {
     state.nextFetchAt = Date.now() / 1000 + config.refreshIntervalMs / 1000;
@@ -1380,6 +1631,7 @@ function showMapUnavailable() {
 
 function bindControls() {
   syncHorizonControls();
+  syncScenarioControls();
   elements.demoDataNote.hidden = !config.demoForecasts;
   elements.refreshButton.addEventListener('click', () => loadData({ force: true }));
   elements.retryLoad.addEventListener('click', () => loadData({ force: true }));
@@ -1407,7 +1659,28 @@ function bindControls() {
     button.addEventListener('click', () => {
       state.horizon = button.dataset.horizon;
       syncHorizonControls();
+      if (state.scenario) renderRows();
       renderMapLayers();
+    });
+  });
+  document.querySelectorAll('[data-scenario-choice]').forEach((button) => {
+    button.addEventListener('click', () => selectScenario(button.dataset.scenarioChoice));
+  });
+  elements.scenarioOptionSelect.addEventListener('change', () => {
+    if (!state.scenario) return;
+    state.scenario.option = elements.scenarioOptionSelect.value;
+    renderScenarioSelection();
+  });
+  elements.scenarioSlotSelect.addEventListener('change', () => {
+    if (!state.scenario) return;
+    state.scenario.slot = elements.scenarioSlotSelect.value;
+    renderScenarioSelection();
+  });
+  document.querySelectorAll('[data-scenario-view]').forEach((button) => {
+    button.addEventListener('click', () => {
+      if (!state.scenario) return;
+      state.scenario.view = button.dataset.scenarioView;
+      renderScenarioSelection();
     });
   });
   document.querySelectorAll('[data-sort]').forEach((button) => {
@@ -1449,6 +1722,7 @@ function boot() {
   state.booted = true;
   bindControls();
   setupMap();
+  loadScenarioData();
   loadData();
   window.setInterval(() => {
     if (document.visibilityState !== 'hidden') loadData();

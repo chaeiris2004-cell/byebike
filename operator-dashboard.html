@@ -26,6 +26,7 @@
         <span class="data-mode" id="dataMode">연결 중</span>
         <span class="base-time" id="baseTime">기준 시각 확인 중</span>
         <span class="freshness-chip" id="dataFreshness" title="서울시 원천 데이터는 최대 약 5분 늦게 반영될 수 있습니다.">데이터 상태 확인 중</span>
+        <span class="freshness-chip delayed scenario-badge" id="scenarioBadge" hidden></span>
         <button class="icon-button refresh-button" id="refreshButton" type="button" title="데이터 새로고침" aria-label="데이터 새로고침">
           <span aria-hidden="true">↻</span>
           <span class="refresh-countdown" id="refreshCountdown">새로고침</span>
@@ -48,11 +49,37 @@
             <span class="section-kicker">LIVE OPERATIONS / SEOUL</span>
             <strong id="mapTitle">서울 전체</strong>
           </div>
-          <div class="map-period" role="group" aria-label="지도 위험도 기준 시간">
-            <button type="button" data-horizon="now" class="active">현재</button>
-            <button type="button" data-horizon="h1">+1h</button>
-            <button type="button" data-horizon="h2">+2h</button>
-            <button type="button" data-horizon="h3">+3h</button>
+          <div class="map-controls">
+            <div class="map-period" role="group" aria-label="지도 위험도 기준 시간">
+              <button type="button" data-horizon="now" class="active">현재</button>
+              <button type="button" data-horizon="h1">+1h</button>
+              <button type="button" data-horizon="h2">+2h</button>
+              <button type="button" data-horizon="h3">+3h</button>
+            </div>
+            <div class="scenario-control">
+              <div class="map-period scenario-period" role="group" aria-label="시나리오 재현 선택">
+                <button type="button" data-scenario-choice="baseline" class="active">실시간</button>
+                <button type="button" data-scenario-choice="heat" disabled>폭염</button>
+                <button type="button" data-scenario-choice="rain" disabled>호우</button>
+                <button type="button" data-scenario-choice="snow" disabled>대설</button>
+                <button type="button" data-scenario-choice="holiday" disabled>공휴일</button>
+                <button type="button" data-scenario-choice="weekend" disabled>주말</button>
+              </div>
+              <div class="scenario-settings" id="scenarioSettings" hidden>
+                <label id="scenarioOptionControl" hidden>
+                  <span class="sr-only">시나리오 옵션</span>
+                  <select id="scenarioOptionSelect"></select>
+                </label>
+                <label>
+                  <span class="sr-only">시나리오 시간대</span>
+                  <select id="scenarioSlotSelect"></select>
+                </label>
+                <div class="map-period scenario-view-period" role="group" aria-label="평소 또는 시나리오 적용 값">
+                  <button type="button" data-scenario-view="base">평소</button>
+                  <button type="button" data-scenario-view="scn" class="active">시나리오 적용</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
         <div id="map" aria-label="카카오 지도"></div>
@@ -99,7 +126,7 @@
             <span>데이터를 불러오지 못했습니다</span>
             <button type="button" id="retryLoad">다시 시도</button>
           </div>
-          <div class="summary-grid">
+          <div class="summary-grid" id="summaryGrid">
             <article class="summary-cell" data-summary="now">
               <span class="summary-time">현재</span>
               <div class="summary-count">--</div>
@@ -121,6 +148,21 @@
               <span class="summary-units">집계 중</span>
             </article>
           </div>
+          <div class="scenario-summary" id="scenarioSummary" hidden>
+            <div class="summary-grid scenario-summary-grid">
+              <article class="summary-cell">
+                <span class="summary-time">순증감 변동폭 비</span>
+                <div class="summary-count" id="scenarioSpreadRatio">-</div>
+                <span class="summary-units">1 = 변화 없음</span>
+              </article>
+              <article class="summary-cell">
+                <span class="summary-time">부족 대여소 비율</span>
+                <div class="summary-count" id="scenarioShortage">-</div>
+                <span class="summary-units">평소 → 시나리오 (%)</span>
+              </article>
+            </div>
+            <div class="scenario-summary-note" id="scenarioSummaryNote" hidden></div>
+          </div>
         </section>
 
         <section class="risk-table-section">
@@ -137,6 +179,7 @@
                   <th scope="col" aria-sort="none"><button type="button" data-sort="h1">+1h<span class="sort-indicators" aria-hidden="true"><span data-sort-direction="asc">▲</span><span data-sort-direction="desc">▼</span></span></button></th>
                   <th scope="col" aria-sort="none"><button type="button" data-sort="h2">+2h<span class="sort-indicators" aria-hidden="true"><span data-sort-direction="asc">▲</span><span data-sort-direction="desc">▼</span></span></button></th>
                   <th scope="col" aria-sort="none"><button type="button" data-sort="h3">+3h<span class="sort-indicators" aria-hidden="true"><span data-sort-direction="asc">▲</span><span data-sort-direction="desc">▼</span></span></button></th>
+                  <th scope="col" id="scenarioDeltaHeader" hidden><span id="scenarioDeltaLabel">평소 대비</span></th>
                 </tr>
               </thead>
               <tbody id="riskRows"></tbody>

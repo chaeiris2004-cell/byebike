@@ -700,6 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
             "/dashboard-config.js": ("dashboard-config.js", "text/javascript; charset=utf-8"),
             "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+            "/scenario-data.json": ("scenario-data.json", "application/json; charset=utf-8"),
             "/maptest.html": ("maptest.html", "text/html; charset=utf-8"),
         }
         if self.path in static_files:
