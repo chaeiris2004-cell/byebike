@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -18,6 +19,7 @@ from urllib.request import Request, urlopen
 
 
 BASE_DIR = Path(__file__).resolve().parent
+TEMP_DATA_DIR = BASE_DIR / "temp-data"
 logger = logging.getLogger(__name__)
 API_BASE = "http://openapi.seoul.go.kr:8088"
 CACHE_SECONDS = 300
@@ -48,6 +50,11 @@ cached_directory = None
 directory_cache_expires_at = 0.0
 hist_cache = {}
 hist_retry_after = {}
+MODEL_DATA_PATH_PATTERN = re.compile(
+    r"^/model-data/(?:meta\.json|stations-meta\.json|scenario/index\.json"
+    r"|live/[0-9]{4}-[0-9]{2}-[0-9]{2}/(?:[01][0-9]|2[0-3])\.json"
+    r"|scenario/(?:heat|rain|snow|holiday|weekend)_[a-z0-9]+_(?:07|15|18)\.json)$"
+)
 
 
 def load_env_file():
@@ -72,6 +79,28 @@ def load_env_file():
 
 
 load_env_file()
+
+
+def resolve_model_data_path(path):
+    parsed_path = urlsplit(path)
+    if parsed_path.scheme or parsed_path.netloc:
+        return None
+    request_path = parsed_path.path
+    decoded_path = unquote(request_path)
+    if "\\" in decoded_path or "\x00" in decoded_path:
+        return None
+    if not MODEL_DATA_PATH_PATTERN.fullmatch(decoded_path):
+        return None
+
+    model_root = (BASE_DIR / "temp-data" / "model").resolve()
+    relative_path = decoded_path[len("/model-data/"):]
+    candidate = (model_root / relative_path).resolve()
+    try:
+        if os.path.commonpath((str(model_root), str(candidate))) != str(model_root):
+            return None
+    except ValueError:
+        return None
+    return candidate
 
 
 def start_ngrok(port):
@@ -694,13 +723,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(502, {"error": message, "fetchedAt": None, "nextFetchAt": None})
             return
 
+        if urlsplit(self.path).path.startswith("/model-data"):
+            model_path = resolve_model_data_path(self.path)
+            if model_path is None or not model_path.is_file():
+                self.send_error(404)
+                return
+            body = model_path.read_bytes()
+            gzip_body = gzip.compress(body, mtime=0) if len(body) >= 1024 else None
+            self.send_body(
+                200,
+                body,
+                "application/json; charset=utf-8",
+                gzip_body=gzip_body,
+            )
+            return
+
         static_files = {
             "/": ("operator-dashboard.html", "text/html; charset=utf-8"),
             "/operator-dashboard.html": ("operator-dashboard.html", "text/html; charset=utf-8"),
             "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
             "/dashboard-config.js": ("dashboard-config.js", "text/javascript; charset=utf-8"),
             "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
-            "/scenario-data.json": ("scenario-data.json", "application/json; charset=utf-8"),
+            "/temp-data/scenario-data.json": ("temp-data/scenario-data.json", "application/json; charset=utf-8"),
+            "/temp-data/seoul-gu.geojson": ("temp-data/seoul-gu.geojson", "application/json; charset=utf-8"),
             "/maptest.html": ("maptest.html", "text/html; charset=utf-8"),
         }
         if self.path in static_files:

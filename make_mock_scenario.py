@@ -7,8 +7,9 @@ from pathlib import Path
 
 
 BASE_DIR = Path(__file__).resolve().parent
-CSV_PATH = BASE_DIR / "bikebike-flow-demo-2026-11-01.csv"
-OUTPUT_PATH = BASE_DIR / "scenario-data.json"
+TEMP_DATA_DIR = BASE_DIR / "temp-data"
+CSV_PATH = TEMP_DATA_DIR / "bikebike-flow-demo-2026-11-01.csv"
+OUTPUT_PATH = TEMP_DATA_DIR / "scenario-data.json"
 REQUIRED_COLUMNS = ("대여소ID", "대여소명", "거치대", "현재 재고")
 
 SCENARIOS = [
@@ -184,6 +185,7 @@ def build_data(stations):
 def main():
     stations = read_stations()
     data = build_data(stations)
+    TEMP_DATA_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(
         json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n",
         encoding="utf-8",

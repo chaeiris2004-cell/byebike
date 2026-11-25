@@ -1,8 +1,13 @@
 window.OPERATOR_CONFIG = Object.freeze({
   apiEndpoint: '/api/stations',
+  defaultDataSource: 'model',
   refreshIntervalMs: 300000,
   pageSize: 75,
   demoForecasts: true,
+  inventoryThresholds: Object.freeze({
+    shortageMaxRatio: 0.2,
+    surplusMinRatio: 1.3
+  }),
   map: Object.freeze({
     districtBubbleLevel: 7,
     clusterLevel: 6,

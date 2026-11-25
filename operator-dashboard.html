@@ -59,13 +59,28 @@
             <div class="scenario-control">
               <div class="map-period scenario-period" role="group" aria-label="시나리오 재현 선택">
                 <button type="button" data-scenario-choice="baseline" class="active">실시간</button>
+                <button type="button" data-scenario-choice="replay" disabled>모델 시연</button>
                 <button type="button" data-scenario-choice="heat" disabled>폭염</button>
                 <button type="button" data-scenario-choice="rain" disabled>호우</button>
                 <button type="button" data-scenario-choice="snow" disabled>대설</button>
                 <button type="button" data-scenario-choice="holiday" disabled>공휴일</button>
                 <button type="button" data-scenario-choice="weekend" disabled>주말</button>
               </div>
+              <div class="replay-settings" id="replaySettings" hidden>
+                <span class="replay-label">기준 시각</span>
+                <button type="button" id="previousReplayHour" aria-label="이전 1시간">◀</button>
+                <label>
+                  <span class="sr-only">기준 날짜</span>
+                  <select id="replayDateSelect" aria-label="기준 날짜"></select>
+                </label>
+                <label>
+                  <span class="sr-only">기준 시각</span>
+                  <select id="replayHourSelect" aria-label="기준 시각"></select>
+                </label>
+                <button type="button" id="nextReplayHour" aria-label="다음 1시간">▶</button>
+              </div>
               <div class="scenario-settings" id="scenarioSettings" hidden>
+                <span class="scenario-date" id="scenarioDate" hidden></span>
                 <label id="scenarioOptionControl" hidden>
                   <span class="sr-only">시나리오 옵션</span>
                   <select id="scenarioOptionSelect"></select>
@@ -152,13 +167,13 @@
             <div class="summary-grid scenario-summary-grid">
               <article class="summary-cell">
                 <span class="summary-time">순증감 변동폭 비</span>
+                <span class="scenario-summary-help">1보다 작을수록 대여소 간 불균형 감소</span>
                 <div class="summary-count" id="scenarioSpreadRatio">-</div>
-                <span class="summary-units">1 = 변화 없음</span>
               </article>
               <article class="summary-cell">
-                <span class="summary-time">부족 대여소 비율</span>
+                <span class="summary-time" id="scenarioShortageLabel">부족 대여소 비율</span>
+                <span class="scenario-summary-help">평소 → 시나리오 적용</span>
                 <div class="summary-count" id="scenarioShortage">-</div>
-                <span class="summary-units">평소 → 시나리오 (%)</span>
               </article>
             </div>
             <div class="scenario-summary-note" id="scenarioSummaryNote" hidden></div>
@@ -195,7 +210,7 @@
           </div>
         </section>
         <footer class="panel-footer">
-          <span id="thresholdNote">기준: 임시값</span>
+          <span id="thresholdNote">재고율 기준: 부족 ≤20% · 과잉 ≥130% · 목표 재고율 미설정</span>
           <span class="forecast-note" id="forecastNote">예측값은 데모 시뮬레이션</span>
         </footer>
       </aside>

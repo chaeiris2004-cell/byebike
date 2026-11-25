@@ -3,5 +3,6 @@
 .quota.json.tmp
 __pycache__/
 poll_test.py
-poll_log.csv
+temp-data/poll_log.csv
 ./venv/
+temp-data/model/

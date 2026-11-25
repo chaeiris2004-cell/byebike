@@ -7,7 +7,7 @@
     python poll_test.py                      # 5개 대여소, 300초 간격, 36회 (약 3시간)
     python poll_test.py --count 3 --interval 60   # 동작 확인용 빠른 테스트 (3회 호출)
 
-산출물: poll_log.csv (호출 1회당 대여소 1행), 종료 시 변경 요약 콘솔 출력.
+산출물: temp-data/poll_log.csv (호출 1회당 대여소 1행), 종료 시 변경 요약 콘솔 출력.
 호출은 주기당 1회(start=1, end=N)이며 재시도하지 않습니다. 인증키는 출력/기록하지 않습니다.
 """
 import argparse
@@ -18,7 +18,7 @@ from pathlib import Path
 
 import server  # .env 로드 및 read_api_key / fetch_page 재사용 (서버는 실행되지 않음)
 
-LOG_PATH = Path(__file__).resolve().parent / "poll_log.csv"
+LOG_PATH = Path(__file__).resolve().parent / "temp-data" / "poll_log.csv"
 FIELDS = ["polled_at", "elapsed_sec", "stationId", "stationName", "parkingBikeTotCnt", "rackTotCnt", "shared", "changed"]
 
 
@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--count", type=int, default=36, help="총 호출 횟수, 기본 36")
     parser.add_argument("--stations", type=int, default=5, help="조회 대여소 수(1부터), 기본 5")
     args = parser.parse_args()
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     api_key = server.read_api_key()
     if not api_key:
@@ -100,4 +101,4 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        print("\n사용자가 중단했습니다. poll_log.csv에 그때까지의 기록이 남아 있습니다.")
+        print("\n사용자가 중단했습니다. temp-data/poll_log.csv에 그때까지의 기록이 남아 있습니다.")
