@@ -458,7 +458,10 @@ function setMapBounds(stations) {
   state.map.setBounds(bounds, 40, 40, 40, 40);
 }
 
-async function applyModelSelection(date, hour, { refreshInfo = true, preserveSelection = true } = {}) {
+async function applyModelSelection(date, hour, {
+  refreshInfo = true,
+  showMissingToast = false
+} = {}) {
   if (!state.modelMeta || !state.stationsMeta) return;
   cancelModelRequest();
   const sequence = state.modelRequestSequence;
@@ -489,9 +492,9 @@ async function applyModelSelection(date, hour, { refreshInfo = true, preserveSel
     syncScenarioControls();
     updateDataStatus();
     updateRefreshButton();
-    renderScenarioSelection({ preservePage: true, preserveSelection });
-    if (enteringModelMode) setMapBounds(state.allStations);
-    if (refreshInfo) refreshStationInfo();
+    if (refreshInfo) refreshStationInfo({ showMissingToast });
+    renderScenarioSelection();
+    if (enteringModelMode && !state.selectedStationId) setMapBounds(state.allStations);
   } catch (error) {
     if (sequence === state.modelRequestSequence
         && !(error instanceof Error && error.name === 'AbortError')) {
@@ -538,9 +541,9 @@ async function applyScenarioSelection(scenario, { refreshInfo = false } = {}) {
     elements.districtFilter.value = state.district;
     syncScenarioControls();
     updateDataStatus();
-    renderScenarioSelection({ preservePage: true, preserveSelection: refreshInfo });
-    if (enteringModelMode) setMapBounds(state.allStations);
-    if (refreshInfo) refreshStationInfo();
+    if (refreshInfo) refreshStationInfo({ showMissingToast: true });
+    renderScenarioSelection();
+    if (enteringModelMode && !state.selectedStationId) setMapBounds(state.allStations);
   } catch (error) {
     if (sequence === state.modelRequestSequence
         && !(error instanceof Error && error.name === 'AbortError')) {
@@ -572,8 +575,8 @@ function selectScenario(scenarioId) {
       ? state.previousModelSelection
       : { date: state.modelDate, hour: state.modelHour };
     applyModelSelection(selection.date, selection.hour, {
-      refreshInfo: !leavingScenario,
-      preserveSelection: !leavingScenario
+      refreshInfo: true,
+      showMissingToast: leavingScenario
     });
     return;
   }
@@ -596,7 +599,7 @@ function selectScenario(scenarioId) {
     view: 'scn'
   };
   const item = state.scenarioData.itemsByKey[getScenarioFrameKey(scenario)];
-  if (item) applyScenarioSelection(scenario);
+  if (item) applyScenarioSelection(scenario, { refreshInfo: true });
 }
 
 function changeReplayHour(offset) {
@@ -627,7 +630,8 @@ function selectSeoulMode() {
     elements.districtFilter.value = state.district;
     syncScenarioControls();
     updateDataStatus();
-    renderScenarioSelection({ preservePage: true, preserveSelection: !leavingScenario });
+    if (leavingScenario) refreshStationInfo({ showMissingToast: true });
+    renderScenarioSelection();
     elements.mapStatus.textContent = `${state.seoulStations.length.toLocaleString('ko-KR')}개 대여소 데이터`;
     return;
   }
@@ -635,10 +639,6 @@ function selectSeoulMode() {
   state.allStations = [];
   state.hasLoadedData = false;
   state.demoForecasts = false;
-  if (leavingScenario) {
-    state.selectedStationId = '';
-    closeStationInfo();
-  }
   syncScenarioControls();
   updateDataStatus();
   elements.dataMode.textContent = '연결 중';
@@ -646,22 +646,17 @@ function selectSeoulMode() {
   elements.dataFreshness.textContent = '조회 중';
   elements.mapStatus.textContent = '서울 API 데이터 불러오는 중';
   renderDashboard();
-  loadData({ force: true });
+  loadData({ force: true, showMissingToast: leavingScenario });
 }
 
-function renderScenarioSelection({ preservePage = false, preserveSelection = false } = {}) {
+function renderScenarioSelection() {
   state.allStations = state.scenario
     ? buildScenarioStations(state.scenarioData?.frames.get(getScenarioFrameKey()), state.scenario)
     : state.liveStations;
-  if (!preserveSelection) {
-    state.selectedStationId = '';
-    closeStationInfo();
-  }
-  if (!preservePage) state.page = 1;
   syncScenarioControls();
   updateDataStatus();
   updateRefreshButton();
-  renderDashboard({ preservePage });
+  renderListForCriteriaChange();
   updateScenarioMapStatus();
 }
 
@@ -1510,15 +1505,17 @@ function openStationInfo(station, marker) {
   }
 }
 
-function refreshStationInfo() {
-  const overlay = state.infoOverlay;
-  if (!overlay || !state.map || typeof overlay.getMap !== 'function'
-      || !state.selectedStationId || overlay.getMap() !== state.map) return;
+function refreshStationInfo({ showMissingToast = false } = {}) {
+  if (!state.selectedStationId) return;
   const station = state.allStations.find((item) => item.stationId === state.selectedStationId);
   if (!station) {
     clearSelection();
+    if (showMissingToast) showToast('선택한 대여소가 이 시나리오에 없어 선택을 해제했습니다.');
     return;
   }
+  const overlay = state.infoOverlay;
+  if (!overlay || !state.map || typeof overlay.getMap !== 'function'
+      || overlay.getMap() !== state.map) return;
   const content = renderSelectedStation(station);
   overlay.setContent(content);
   content.style.pointerEvents = 'auto';
@@ -2508,7 +2505,7 @@ function showToast(message) {
   state.toastTimer = setTimeout(() => { elements.toast.hidden = true; }, 2600);
 }
 
-async function loadData({ force = false } = {}) {
+async function loadData({ force = false, showMissingToast = false } = {}) {
   if (state.scenario || state.dataSource === 'model' || state.isLoading) return;
   if (!force && Number.isFinite(state.nextFetchAt) && Date.now() / 1000 < state.nextFetchAt) return;
   state.isLoading = true;
@@ -2553,13 +2550,8 @@ async function loadData({ force = false } = {}) {
     fillDistrictSelect();
     elements.districtFilter.value = state.district;
     updateDataStatus();
-    const tableScroll = document.getElementById('tableScroll');
-    const previousScrollTop = tableScroll?.scrollTop ?? 0;
-    renderDashboard({ preservePage: true });
-    if (tableScroll) {
-      const maxScrollTop = Math.max(0, tableScroll.scrollHeight - tableScroll.clientHeight);
-      tableScroll.scrollTop = Math.min(previousScrollTop, maxScrollTop);
-    }
+    refreshStationInfo({ showMissingToast });
+    renderListForCriteriaChange();
     const stationsWithCoordinates = state.allStations.filter((station) =>
       Number.isFinite(station.lat) && Number.isFinite(station.lon));
     if (state.map && hasMapSdk() && stationsWithCoordinates.length) {
@@ -2572,7 +2564,6 @@ async function loadData({ force = false } = {}) {
       elements.mapStatus.textContent = `${stationsWithCoordinates.length.toLocaleString('ko-KR')}개 대여소 데이터`;
     }
     updateScenarioMapStatus();
-    refreshStationInfo();
 
   } catch (error) {
     if (state.dataSource !== 'seoul') return;
@@ -2685,8 +2676,7 @@ function bindControls() {
     button.addEventListener('click', () => {
       state.horizon = button.dataset.horizon;
       syncHorizonControls();
-      if (state.scenario) renderRows();
-      renderMapLayers();
+      renderListForCriteriaChange();
       refreshStationInfo();
     });
   });
@@ -2721,7 +2711,7 @@ function bindControls() {
     button.addEventListener('click', () => {
       if (!state.scenario) return;
       state.scenario.view = button.dataset.scenarioView;
-      renderScenarioSelection({ preservePage: true, preserveSelection: true });
+      renderScenarioSelection();
       refreshStationInfo();
     });
   });
