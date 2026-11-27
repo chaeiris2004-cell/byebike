@@ -4,5 +4,11 @@
 __pycache__/
 poll_test.py
 temp-data/poll_log.csv
-./venv/
+venv/
 temp-data/model/
+.venv/
+.env.*
+!.env.example
+*.log
+ngrok*.yml
+.DS_Store

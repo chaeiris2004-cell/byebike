@@ -1432,6 +1432,32 @@ function renderSelectedStation(station) {
   forecastStatusLine.className = `map-info-current ${forecastStatus || 'unknown'}`;
   content.append(forecastStatusLine);
 
+  if (!state.scenario) {
+    const index = horizonNumber - 1;
+    const probabilities = station.extra?.p_short;
+    const overProbabilities = station.extra?.p_over;
+    if (Array.isArray(probabilities) && Array.isArray(overProbabilities)
+      && Number.isFinite(probabilities[index]) && Number.isFinite(overProbabilities[index])) {
+      const probabilityLine = textNode(
+        'span',
+        `부족 확률 ${Math.round(probabilities[index] * 100)}% · 과잉 확률 ${Math.round(overProbabilities[index] * 100)}%`
+      );
+      probabilityLine.className = 'map-info-current';
+      content.append(probabilityLine);
+    }
+
+    const stockRanges = station.extra?.stock_range80;
+    const stockRange = Array.isArray(stockRanges) ? stockRanges[index] : null;
+    if (Array.isArray(stockRange) && Number.isFinite(stockRange[0]) && Number.isFinite(stockRange[1])) {
+      const rangeLine = textNode(
+        'span',
+        `예상 재고 80% 범위 ${Math.round(stockRange[0]).toLocaleString('ko-KR')}~${Math.round(stockRange[1]).toLocaleString('ko-KR')}대`
+      );
+      rangeLine.className = 'map-info-current';
+      content.append(rangeLine);
+    }
+  }
+
   const flow = station.flow?.[horizon];
   const flowValue = Number.isFinite(flow)
     ? `${flow > 0 ? '+' : flow < 0 ? '−' : ''}${Math.abs(flow).toLocaleString('ko-KR', {
